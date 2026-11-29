@@ -124,6 +124,39 @@ struct NormalizerTests {
         }
     }
 
+    @Test("matte with a subject the segmenter scores near zero: nothing_found, once, with the mask and the score as they came out")
+    func matteSubjectScoredNearZero() async throws {
+        func run(score: Float, box: MESValue) async throws -> (job: Job, left: Double) {
+            var out: (Job, Double)?
+            try await withEngine(host: FakeHost(boxScore: score)) { probe in
+                let job = try await probe.succeed(JobRequest(operation: "image.matte", inputs: ["image": image(Fixtures.twoBalls())],
+                                                             params: ["subject": ["box": box], "outputs": ["mask"]]))
+                out = (job, try DecodedImage(try await probe.output(job, 0).1).mean(channel: 0, in: Fixtures.leftBallCore))
+            }
+            return try #require(out)
+        }
+        func score(_ job: Job) -> Double? { job.result?.effective["model_params"]?["segmenter_score"]?.numberValue }
+        let onTheBall = Fixtures.leftBallBox.json
+
+        // SAM 2.1's miss on the disc (AB-A-0301) with pixels left in the product: the warning, and nothing else changes.
+        let low = try await run(score: 0.00496, box: onTheBall)
+        #expect(low.left == 255)
+        #expect(low.job.warnings.map(\.code) == ["nothing_found"] && low.job.warnings.first?.param == "subject")
+        #expect(low.job.warnings.first?.message.contains("0.005") == true)
+        #expect(score(low.job) == Double(Float(0.00496)))
+
+        // Just under the line warns; the line itself and a normal score don't.
+        #expect(try await run(score: 0.049, box: onTheBall).job.warnings.map(\.code) == ["nothing_found"])
+        #expect(try await run(score: RunPlan.subjectScoreFloor, box: onTheBall).job.warnings.isEmpty)
+        let normal = try await run(score: 0.32, box: onTheBall)
+        #expect(normal.left == 255 && normal.job.warnings.isEmpty && score(normal.job) == Double(Float(0.32)))
+
+        // A low score and an empty product: one warning, the empty mask's.
+        let both = try await run(score: 0.00496, box: ["x": 0.42, "y": 0, "width": 0.14, "height": 0.1])
+        #expect(both.left == 0 && both.job.warnings.map(\.code) == ["nothing_found"])
+        #expect(both.job.warnings.first?.message.contains("the mask is empty") == true)
+    }
+
     @Test("matte without a segmenter on the host: no subject parameter, no supports.subject, and a subject is refused (422)")
     func matteSubjectNeedsASegmenter() async throws {
         let cards = FakeHost.catalog.filter { !$0.capabilities.contains(.promptSegment) }

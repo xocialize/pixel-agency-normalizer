@@ -19,10 +19,13 @@ final class FakeHost: ModelHost {
     let extraLayers: Int
     /// Edit models that hand their first image back as it is (a model that paints nothing).
     let echoEdits: Set<String>
+    /// The score a segmenter gives a box prompt (a real one scores a miss near zero and may still return pixels).
+    let boxScore: Float
 
     init(_ cards: [ModelCard] = FakeHost.catalog, failure: (any Error & Sendable)? = nil, extraLayers: Int = 0,
-         echoEdits: Set<String> = []) {
+         echoEdits: Set<String> = [], boxScore: Float = 0.9) {
         self.cards = cards; self.failure = failure; self.extraLayers = extraLayers; self.echoEdits = echoEdits
+        self.boxScore = boxScore
     }
 
     func models() async -> [ModelCard] { cards }
@@ -71,7 +74,7 @@ final class FakeHost: ModelHost {
         case .promptSegment:
             // A box prompt selects the box; point prompts select what is nearer an include point than any exclude point.
             if let box = work.params["box"]?.arrayValue?.compactMap(\.numberValue), box.count == 4 {
-                return .matte(Self.region(w, h) { x, y in x >= box[0] && x < box[2] && y >= box[1] && y < box[3] }, score: 0.9)
+                return .matte(Self.region(w, h) { x, y in x >= box[0] && x < box[2] && y >= box[1] && y < box[3] }, score: boxScore)
             }
             if let points = work.params["points"]?.arrayValue?.map({ $0.arrayValue?.compactMap(\.numberValue) ?? [] }), !points.isEmpty,
                let labels = work.params["pointLabels"]?.arrayValue?.compactMap(\.intValue), labels.count == points.count, labels.contains(0) {

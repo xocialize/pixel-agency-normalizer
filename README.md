@@ -100,6 +100,10 @@ is black. `mask` and `extract` then cover the subject alone.
   while the host has such a segmenter. Without one the operation is exactly as it was, and a `subject` is refused with
   422 `unsupported_parameter`.
 - A subject that selects nothing the matte covers gives an empty mask and the warning `nothing_found`.
+- A segmenter score under 0.05 warns `nothing_found` too, whatever is left in the mask (0.5.2, AB-A-0349): SAM 2.1
+  scored 0.005 for a loose box round a flat disc and returned none of the disc, and the job used to succeed with no
+  warning. On Gaea's seven runs every hit scored 0.32 or more. It is a warning, not a refusal: the mask and
+  `segmenter_score` are unchanged. The line is `RunPlan.subjectScoreFloor`, measured on SAM 2.1 only.
 - Without `subject` nothing changes: one model run, the same bytes.
 
 Measured here on the fake host only (IMAGE-020 and IMAGE-021 pass, with a box and with points). Not run in this
@@ -137,7 +141,7 @@ a model:
   the next seed, then LaMa fills, with `model_fallback` saying which.
 - A model without the fact runs exactly as before. `image.erase` is unchanged.
 
-Both measured here on the fake host only (18 tests; 0.5.1 also runs the conformance suite over a host with both). Not run in this repository: real models. Gaea checks them with
+Both measured here on the fake host only (19 tests since 0.5.2; 0.5.1 also runs the conformance suite over a host with both). Not run in this repository: real models. Gaea checks them with
 Fibo 2.0 (AB-T-0496, AB-A-0299).
 
 ## Licence

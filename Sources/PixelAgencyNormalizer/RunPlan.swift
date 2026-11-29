@@ -768,7 +768,9 @@ struct RunPlan {
     /// matte's level stays where the segmenter's mask is (their product, so the matte's soft edges survive inside the
     /// subject and everything outside it is black). The segmenter is a helper: its licence is held to the request's
     /// policy, it is named in `provenance.helpers` with the role `subject`, and `effective.subject` says what ran. A
-    /// subject that selects nothing the matte covers leaves an empty mask, with `nothing_found`.
+    /// subject that selects nothing the matte covers leaves an empty mask, with `nothing_found`. So does a segmenter
+    /// score under `subjectScoreFloor`, whatever is left in the mask: the segmenter found no subject there. That is a
+    /// warning only; the mask and `segmenter_score` are returned as they came out.
     mutating func keep(_ matte: Mask, to subject: ImageSubject, input: Pixels) async throws -> Mask {
         guard let card = await normalizer.subjectSegmenter() else {
             throw MESError(.unsupportedParameter, "No segmenter is on this engine to pick out a subject.", param: ImageProfile.Param.subject)
@@ -803,9 +805,17 @@ struct RunPlan {
         if !kept.values.contains(where: { $0 > 0 }) {
             warn(ImageProfile.WarningCode.nothingFound, "The subject selects nothing \(context.model.title) cut out; the mask is empty.",
                  param: ImageProfile.Param.subject)
+        } else if let score, score < Self.subjectScoreFloor {
+            warn(ImageProfile.WarningCode.nothingFound, "\(card.displayName) found no subject there (score "
+                 + String(format: "%.3f", score) + "); the mask is unlikely to be the subject.", param: ImageProfile.Param.subject)
         }
         return kept
     }
+
+    /// The segmenter score under which a subject counts as not found (AB-A-0349). On Gaea's seven SAM 2.1 runs the one
+    /// miss scored 0.005 (a loose box round a flat disc, none of the disc in the mask) and every hit 0.32 or more, so
+    /// 0.05 is ten times the miss and a sixth of the weakest hit. Measured on SAM 2.1 only.
+    static let subjectScoreFloor: Float = 0.05
 
     mutating func segment() async throws -> [ProducedOutput] {
         let input = try load("image")
