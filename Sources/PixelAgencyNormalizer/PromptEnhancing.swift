@@ -15,6 +15,10 @@ public protocol PromptEnhancing: Sendable {
     func profile(forModel model: String) -> PromptProfile?
     /// What becomes of `prompt` without calling a backbone, or nil when the rewrite would call one (`always`: the
     /// request's `prompt_enhance: on`). It reads only the prompt and the profile, so the backbone loads only when needed.
+    ///
+    /// An edit (`task: .imageEdit`) is asked too, since 0.5.0 (AB-A-0303): answer `.needsVision` unless the profile
+    /// rewrites an instruction from its words alone, or `enhance` is called for it. The normalizer no longer stops edits
+    /// itself.
     func skip(_ prompt: String, profile: PromptProfile, task: PromptTask, always: Bool) -> PromptOutcome?
     /// Rewrites `prompt` with `profile` on `backbone`, which the normalizer routed and prepared. `targetSize` is the size a
     /// structured profile lays out for (nil for prose). Rethrows cancellation; any other failure is an outcome.
@@ -62,9 +66,12 @@ public struct PromptProfile: Sendable, Equatable {
 /// What a rewrite is for.
 public enum PromptTask: String, Sendable {
     case textToImage
-    /// An edit's instruction: its rewriter would need to see the image.
+    /// An edit's instruction. Most profiles' rewriter would need to see the image; one that rewrites from the words
+    /// alone says so through `PromptEnhancing.skip`.
     case imageEdit
 
+    /// The task comes with images a rewriter might need: what an enhancer's `skip` answers `.needsVision` for, unless its
+    /// profile rewrites the text alone.
     public var needsVision: Bool { self == .imageEdit }
 }
 

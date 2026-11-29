@@ -310,6 +310,14 @@ struct RunPlan {
     }
 
     mutating func edit() async throws -> [ProducedOutput] {
+        let base = seed(count: 1)
+        // The request's instruction, enhanced when the model's profile rewrites one from its words alone (AB-A-0303); most
+        // report `needs_vision` and keep it. Before the edit model loads, as generate does: one heavy model at a time. An
+        // edit takes its size from the request or its first image, never from a rewrite.
+        let typed = context.input("instruction")?.text ?? ""
+        var instruction = try await enhancedPrompt(typed, param: "instruction", task: .imageEdit, seed: base)
+        suggestedSize = nil
+        layoutCanvas = nil
         let route = try await route(.imageEdit)
         var images: [ModelImage] = []
         var first: Pixels?
@@ -322,10 +330,6 @@ struct RunPlan {
         }
         guard let first else { throw NormalizerError.input("image.edit needs at least one image.") }
         let size = size(for: route, required: false)
-        let base = seed(count: 1)
-        // An edit's rewriter would need to see the image (E4): for now this reports `needs_vision` and keeps the instruction.
-        let typed = context.input("instruction")?.text ?? ""
-        var instruction = try await enhancedPrompt(typed, param: "instruction", task: .imageEdit, seed: base)
         // The request's adapters: an IC adapter takes its slots' images, in order, from the edit's images.
         let adapters = await applyAdapters(route, prompt: &instruction, param: "instruction", images: images)
         reportPrompt(instruction, typed: typed, param: "instruction")
@@ -360,12 +364,29 @@ struct RunPlan {
         await normalizer.host.model(context.model.id)?.capabilities.contains(.imageEdit) ?? false
     }
 
+    /// Whether the chosen edit model takes a mask itself (`ModelCard.maskedEdit`): fill and extend then hand it the
+    /// region as a mask instead of marking it in the picture.
+    func masksItself() async -> Bool {
+        guard let card = await normalizer.host.model(context.model.id) else { return false }
+        return card.maskedEdit && card.capabilities.contains(.imageEdit)
+    }
+
     mutating func inpaint() async throws -> [ProducedOutput] {
         let original = try load("image")
         let mask = try loadMask("mask", for: original)
         let prompt = context.input("prompt")?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if spec.operation == "image.erase", await generative() {
             return [try write(FillRoute.composite(result: try await eraseByName(original, mask: mask), over: original, mask: mask), name: "image")]
+        }
+        if spec.operation == "image.fill", await masksItself() {
+            // The model's own trained mask (AB-A-0299): the request's prompt is the instruction, as typed.
+            let instruction = prompt.isEmpty ? MaskedEdit.fill : prompt
+            let result: Pixels
+            switch try await paintMasked(original, region: mask.hole, instruction: instruction) {
+            case .painted(let painted): result = painted
+            case .rejected(let why): result = try await fallBack(original, hole: mask.hole, because: why)
+            }
+            return [try write(FillRoute.composite(result: result, over: original, mask: mask), name: "image")]
         }
         if spec.operation == "image.fill", await generative() {
             let instruction = prompt.isEmpty
@@ -388,8 +409,8 @@ struct RunPlan {
         return [try write(FillRoute.composite(result: result, over: original, mask: mask), name: "image")]
     }
 
-    /// The edit model left its region unpainted (the marker colour is still there, twice): LaMa fills it instead,
-    /// so the marker never reaches an output.
+    /// The edit model left its region unpainted (the marker colour is still there, twice; or, through its own mask,
+    /// `MaskedEdit.problem`): LaMa fills it instead, so the marker never reaches an output.
     mutating func fallBack(_ canvas: Pixels, hole: Mask, because: String? = nil) async throws -> Pixels {
         warn("model_fallback", "\(context.model.title) \(because ?? "didn't paint the area usably twice"); LaMa filled it instead.")
         let lama = try await route(.imageInpaint, helper: true)
@@ -461,10 +482,22 @@ struct RunPlan {
                 + "\(edges.count > 1 ? "edges" : "edge") with a seamless continuation of the scene"
                 + (prompt.isEmpty ? "" : " showing \(prompt)") + ". Keep everything else unchanged."
             let sides = FillRoute.sides(width: canvas.width, height: canvas.height, left: l, top: t, right: r, bottom: b)
-            guard let paintedRegion = try await paint(canvas, region: mask, instruction: instruction, prompt: prompt,
-                                                      parts: sides, checkDark: true) else {
-                let filled = try await fallBack(canvas, hole: mask)
-                return [try write(FillRoute.composite(result: filled, over: canvas, mask: mask), name: "image")]
+            let paintedRegion: Pixels
+            if await masksItself() {
+                // The model's own trained mask (AB-A-0299): the new border is the mask, and no marker is shown.
+                switch try await paintMasked(canvas, region: mask, instruction: MaskedEdit.extend(prompt), parts: sides) {
+                case .painted(let painted): paintedRegion = painted
+                case .rejected(let why):
+                    let filled = try await fallBack(canvas, hole: mask, because: why)
+                    return [try write(FillRoute.composite(result: filled, over: canvas, mask: mask), name: "image")]
+                }
+            } else {
+                guard let marked = try await paint(canvas, region: mask, instruction: instruction, prompt: prompt,
+                                                   parts: sides, checkDark: true) else {
+                    let filled = try await fallBack(canvas, hole: mask)
+                    return [try write(FillRoute.composite(result: filled, over: canvas, mask: mask), name: "image")]
+                }
+                paintedRegion = marked
             }
             let painted = FillRoute.composite(result: paintedRegion, over: canvas, mask: mask)
             // The edit model continued its own re-rendering of the picture, so its border can meet the original out of
@@ -516,6 +549,48 @@ struct RunPlan {
             modelParams["rejected"] = .string(problem)
         }
         return nil
+    }
+
+    /// What `paintMasked` made of a region.
+    enum MaskedPainting {
+        case painted(Pixels)
+        /// Both tries came back unusable, and why, in the words `fallBack` reports.
+        case rejected(String)
+    }
+
+    /// An edit model that takes a mask itself (`ModelCard.maskedEdit`, AB-A-0299) paints `region` as `instruction` says.
+    /// It gets the canvas as it is in `images` and the region in `mask` (white = repaint), at the canvas's size; no marker
+    /// is drawn, so there is none to look for. The result is at the canvas's size, harmonized toward it; the caller
+    /// composites it with the mask, so only the region changes.
+    ///
+    /// What counts as an unusable result, with no marker to check (`MaskedEdit.problem`): another framing than the one
+    /// asked for (the model cropped to an aspect ratio of its own, so its pixels no longer line up with the mask), a
+    /// region handed back as it was, or, on extend (`parts`: one per new side), a side left dark. Such a result is retried
+    /// once with the next seed; after that the caller falls back to LaMa.
+    mutating func paintMasked(_ canvas: Pixels, region: Mask, instruction: String, parts: [Mask]? = nil) async throws -> MaskedPainting {
+        let route = try await route(.imageEdit)
+        record(route)
+        modelParams["masked_edit"] = .bool(true)
+        let fitted = route.envelope.fit(width: canvas.width, height: canvas.height)
+            ?? route.envelope.clamp(width: canvas.width, height: canvas.height)
+        let base = seed(count: 2)
+        var problem = ""
+        for attempt in 0..<2 {
+            let answer = try image(try await invoke(route, params: ["prompt": .string(instruction)],
+                                                    inputs: ["images": [Media.modelImage(canvas)], "mask": [Media.modelImage(region)]],
+                                                    metaData: writtenPromptKeys(route), seed: base + UInt64(attempt),
+                                                    width: fitted.width, height: fitted.height))
+            let reframed = MaskedEdit.reframed(answer.width, answer.height, asked: fitted)
+            let result = answer.resized(canvas.width, canvas.height)
+            guard let found = reframed ? "framing" : MaskedEdit.problem(result, canvas: canvas, region: region, extendSides: parts) else {
+                seedUsed = base + UInt64(attempt)
+                if attempt > 0 { modelParams["retries"] = .number(Double(attempt)) }
+                return .painted(FillRoute.harmonize(result, toward: canvas, region: region))
+            }
+            problem = found
+            modelParams["rejected"] = .string(found)
+        }
+        return .rejected(MaskedEdit.because[problem] ?? "didn't paint the area usably twice")
     }
 
     /// `canvas` as {left, top, right, bottom}, or {size, anchor}, in pixels.
@@ -808,6 +883,63 @@ final class ProgressRelay: Sendable {
         continuation.finish()
         await task.value
     }
+}
+
+/// Fill and extend through an edit model's own trained mask (`ModelCard.maskedEdit`, AB-A-0299): the instructions the
+/// engine writes, which never mention a marker, and how an unusable result is recognised without one.
+enum MaskedEdit {
+    /// A fill with no prompt.
+    static let fill = "Fill the masked area so it blends seamlessly into the rest of the picture, as if nothing had been "
+        + "there. Keep everything else unchanged."
+
+    /// An extend: the mask is the new border.
+    static func extend(_ prompt: String) -> String {
+        "Continue the scene seamlessly into the masked area" + (prompt.isEmpty ? "" : ", showing \(prompt)")
+            + ". Keep everything else unchanged."
+    }
+
+    /// The result's aspect ratio is more than 2% off the one asked for: the model cropped to a framing of its own.
+    static func reframed(_ width: Int, _ height: Int, asked: (width: Int, height: Int)) -> Bool {
+        guard width > 0, height > 0 else { return true }
+        let (got, want) = (Double(width) / Double(height), Double(asked.width) / Double(asked.height))
+        return abs(got / want - 1) > 0.02
+    }
+
+    /// Below this mean change inside the region (0–255 over RGB), the model handed the region back as it was. Kept low:
+    /// a fill may rightly stay close to what was there, and only an untouched region should cost a retry.
+    static let handedBack = 1.0
+
+    /// Why a masked edit's result (at the canvas's size) can't be used, or nil. On extend (`extendSides`), a side under
+    /// half as bright as the picture along its edge is `dark`, as `FillRoute.paintingProblem` judges it; its marker test
+    /// isn't run, so a fill may be purple. On fill, a region that matches the picture it was given is `unchanged` (an
+    /// extend's border starts as the picture's stretched edge, which a plain sky may rightly match, so it isn't asked).
+    static func problem(_ result: Pixels, canvas: Pixels, region: Mask, extendSides: [Mask]?) -> String? {
+        guard let sides = extendSides else {
+            return Media.meanDifference(result, canvas, within: region) < handedBack ? "unchanged" : nil
+        }
+        let (w, h) = (canvas.width, canvas.height)
+        func luma(_ p: Pixels, _ i: Int) -> Double {
+            0.299 * Double(p.rgba[i * 4]) + 0.587 * Double(p.rgba[i * 4 + 1]) + 0.114 * Double(p.rgba[i * 4 + 2])
+        }
+        for side in sides {
+            var inside = 0, brightness = 0.0
+            for i in 0..<(w * h) where side.values[i] > 0 { inside += 1; brightness += luma(result, i) }
+            guard inside > 0 else { continue }
+            let outside = Mask(width: w, height: h, values: side.values.map { $0 > 0 ? 0 : 255 })
+            let band = FillRoute.seamBand(of: outside, width: FillRoute.seamBandWidth(width: w, height: h))
+            var edge = 0.0, n = 0
+            for i in 0..<(w * h) where band.values[i] > 0 && canvas.rgba[i * 4 + 3] > 0 { edge += luma(canvas, i); n += 1 }
+            if n > 0, brightness / Double(inside) < 0.5 * (edge / Double(n)) { return "dark" }
+        }
+        return nil
+    }
+
+    /// `fallBack`'s words for each problem.
+    static let because: [String: String] = [
+        "framing": "returned another framing than the picture's twice",
+        "unchanged": "handed the area back unchanged twice",
+        "dark": "left the new area dark twice",
+    ]
 }
 
 /// Erasing by name (AB-T-0220): the removal gate's question to Mage-VL, its instruction to the editor, and how a

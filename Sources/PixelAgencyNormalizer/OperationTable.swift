@@ -236,8 +236,8 @@ enum OperationTable {
     /// The prompt enhancer's preview (Image §3.1; AB-D-0155, E5): its offers are the enhancer's `backbones`, and it's
     /// declared while one is on (`ImageNormalizer.descriptor`). A preview runs on the backbone its target's profile needs
     /// (`ImageNormalizer.defaultModel` chooses it; `validate` refuses a named one that isn't). `target_model` is narrowed
-    /// there to the target's offers. `images` aren't declared: the targets' enhancer reads no image (an edit's rewriter
-    /// needs vision, E4).
+    /// there to the target's offers. `images` aren't declared: the targets' enhancer reads no image. `image.edit` isn't
+    /// a target (`PromptEnhancement.previewTargets`).
     static func preview(backbones: [String]) -> OperationSpec {
         OperationSpec(PromptEnhancement.preview, .llm, defaults: backbones,
                       params: [ImageProfile.Param.targetOperation, ImageProfile.Param.targetModel, "seed"],

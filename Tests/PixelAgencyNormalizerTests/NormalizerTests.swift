@@ -21,7 +21,7 @@ func config() -> EngineConfiguration {
 }
 
 /// Serves a normalizer over `host` on a free loopback port, connected with the conformance suite's probe.
-func withEngine(host: FakeHost = FakeHost(), enhancer: FakeEnhancer? = nil, options: ImageNormalizer.Options = .init(),
+func withEngine(host: FakeHost = FakeHost(), enhancer: (any PromptEnhancing)? = nil, options: ImageNormalizer.Options = .init(),
                 _ body: (Probe) async throws -> Void) async throws {
     let engine = ImageNormalizer(host: host, enhancer: enhancer, options: options)
     let server = MESEngineServer(engine: engine, configuration: config())
@@ -326,6 +326,144 @@ struct NormalizerTests {
                                                          params: ["size": ["width": 256, "height": 256], "prompt_enhance": "off"]))
             #expect(off.result?.effective["prompt"] == nil && host.calls.withLock { $0.last?.params["prompt"] } == "a lighthouse")
         }
+    }
+
+    @Test("edit: the enhancer decides. A profile that rewrites an instruction from its words is called, and the others still report needs_vision (AB-A-0303)")
+    func editEnhancement() async throws {
+        let host = FakeHost(FakeHost.catalog + [FakeHost.maskedEditor()]), enhancer = EditEnhancer()
+        func edit(_ model: String, _ mode: String? = nil) -> JobRequest {
+            JobRequest(operation: "image.edit", inputs: ["images": image(Fixtures.png(width: 80, height: 48)), "instruction": .text("make it green")],
+                       params: mode.map { ["prompt_enhance": .string($0), "seed": 3] } ?? ["seed": 3], model: model)
+        }
+        try await withEngine(host: host, enhancer: enhancer) { probe in
+            // Declared on edit while a profile that rewrites edits is on, with its offer's note.
+            let d = try #require(probe.descriptor("image.edit"))
+            #expect(d.params["properties"]?[ImageProfile.Param.promptEnhance] != nil)
+            #expect(d.models.first { $0.id == "fibo-2-dev" }?.notes?.contains("effective.instruction") == true)
+            #expect(d.models.first { $0.id == "klein-4b" }?.notes?.contains("effective.instruction") != true)
+
+            // auto, a recommended profile: the enhancer is called for the edit, before the edit model loads.
+            host.prepared.withLock { $0 = [] }
+            let job = try await probe.succeed(edit("fibo-2-dev"))
+            #expect(enhancer.calls.withLock { $0 } == [.imageEdit])
+            #expect(host.prepared.withLock { $0 } == ["tiny-llm", "fibo-2-dev"])
+            #expect(job.result?.effective["instruction"]?.stringValue == EditEnhancer.rewrite)
+            #expect(job.result?.effective["prompt_enhance"] == "auto")
+            #expect(job.warnings.map(\.code) == ["prompt_rewritten"] && job.warnings.first?.param == "instruction")
+            #expect(host.calls.withLock { $0.last?.params["prompt"]?.stringValue } == EditEnhancer.rewrite)
+            let record = job.result?.effective["model_params"]?["prompt_enhancement"]
+            #expect(record?["outcome"] == "enhanced" && record?["profile"] == "fibo2" && record?["applied"] == true)
+            #expect(job.result?.provenance.helpers?.map(\.id) == ["tiny-llm"])
+            #expect(job.result?.provenance.helpers?.first?.role == "prompt_enhance")
+            // A rewrite's suggested size isn't the edit's: the first image sets it.
+            #expect(job.result?.outputs.first?.width == 80 && job.result?.outputs.first?.height == 48)
+            #expect(job.result?.effective["size"] == nil)
+
+            // off: as typed, and nobody is called.
+            let off = try await probe.succeed(edit("fibo-2-dev", "off"))
+            #expect(off.result?.effective["instruction"] == nil && off.warnings.isEmpty)
+            #expect(host.calls.withLock { $0.last?.params["prompt"] } == "make it green")
+            #expect(enhancer.calls.withLock { $0.count } == 1)
+
+            // Another profile's edit: asked, answers needs_vision, as typed; under on, the warning says why.
+            enhancer.asked.withLock { $0 = [] }
+            let auto = try await probe.succeed(edit("klein-4b"))
+            #expect(enhancer.asked.withLock { $0 }.contains("klein"))
+            #expect(auto.result?.effective["model_params"]?["prompt_enhancement"]?["outcome"] == "needs_vision")
+            #expect(auto.result?.effective["instruction"] == nil && auto.warnings.isEmpty)
+            let on = try await probe.succeed(edit("klein-4b", "on"))
+            #expect(on.result?.effective["model_params"]?["prompt_enhancement"]?["outcome"] == "needs_vision")
+            #expect(on.warnings.map(\.code) == ["prompt_enhance_ignored"] && on.result?.provenance.helpers == nil)
+            #expect(on.warnings.first?.message.contains("need to see the image") == true)
+            #expect(host.calls.withLock { $0.last?.params["prompt"] } == "make it green")
+            #expect(enhancer.calls.withLock { $0.count } == 1)
+        }
+        // With an enhancer whose profiles rewrite no edit, image.edit is as it was: no prompt_enhance.
+        try await withEngine(host: FakeHost(), enhancer: FakeEnhancer()) { probe in
+            #expect(probe.descriptor("image.edit")?.params["properties"]?[ImageProfile.Param.promptEnhance] == nil)
+        }
+    }
+
+    @Test("fill and extend through an edit model's own mask: the mask reaches a model that declares it and the marker doesn't; a model without it runs as before (AB-A-0299)")
+    func maskedEdit() async throws {
+        let marker: [UInt8] = [255, 0, 255, 255]
+        /// How many of `image`'s pixels are the magenta marker.
+        func marked(_ image: ModelImage?) throws -> Int {
+            let p = try Media.pixels(try #require(image))
+            return (0..<(p.width * p.height)).count { Array(p.rgba[($0 * 4)..<($0 * 4 + 4)]) == marker }
+        }
+        func fill(_ model: String, prompt: String? = "a red mug") -> JobRequest {
+            var inputs: [String: RequestInput] = ["image": image(), "mask": .one(.inline(mediaType: "image/png", data: Fixtures.mask()))]
+            if let prompt { inputs["prompt"] = .text(prompt) }
+            return JobRequest(operation: "image.fill", inputs: inputs, params: ["seed": 11], model: model)
+        }
+        let original = try Media.pixels(ModelImage(format: .png, data: Fixtures.png()))
+        let host = FakeHost(FakeHost.catalog + [FakeHost.maskedEditor()])
+        try await withEngine(host: host) { probe in
+            // With the fact: the picture as it is, the hole as the mask, the prompt as the instruction.
+            let job = try await probe.succeed(fill("fibo-2-dev"))
+            var work = try #require(host.calls.withLock { $0.last })
+            #expect(work.route.id == "fibo-2-dev" && work.route.capability == .imageEdit && work.seed == 11)
+            #expect(work.inputs["images"]?.count == 1 && work.inputs["mask"]?.count == 1)
+            #expect(try Media.pixels(try #require(work.inputs["images"]?.first)) == original)
+            #expect(try marked(work.inputs["images"]?.first) == 0)
+            let mask = try Media.mask(ModelMatte(data: try #require(work.inputs["mask"]?.first).data), width: 64, height: 48)
+            #expect(mask.values[10 * 64 + 5] == 0 && mask.values[10 * 64 + 60] == 255)
+            #expect(work.params["prompt"] == "a red mug")
+            #expect(job.warnings.isEmpty && job.result?.effective["model_params"]?["masked_edit"] == true)
+            #expect(host.calls.withLock { $0.count } == 1)
+            // Composited through the mask: the kept half is the picture's, the masked half the model's.
+            let out = try DecodedImage(try await probe.output(job, 0).1)
+            #expect(out.width == 64 && out.height == 48)
+            #expect(Array(out.rgba[(10 * 64 + 5) * 4..<(10 * 64 + 5) * 4 + 3]) == Array(original.rgba[(10 * 64 + 5) * 4..<(10 * 64 + 5) * 4 + 3]))
+            #expect(out.rgba[(10 * 64 + 60) * 4 + 1] > 150 && out.rgba[(10 * 64 + 60) * 4] < 110)
+
+            // No prompt: the engine's own wording, with no marker in it.
+            _ = try await probe.succeed(fill("fibo-2-dev", prompt: nil))
+            work = try #require(host.calls.withLock { $0.last })
+            #expect(work.params["prompt"]?.stringValue == MaskedEdit.fill && !MaskedEdit.fill.contains("magenta"))
+            #expect(work.inputs["mask"]?.count == 1)
+
+            // Without the fact: as before. The marker in the picture, the marker's instruction, no mask.
+            let before = try await probe.succeed(fill("klein-4b"))
+            work = try #require(host.calls.withLock { $0.last })
+            #expect(work.route.id == "klein-4b" && work.inputs["mask"] == nil)
+            #expect(try marked(work.inputs["images"]?.first) == 32 * 48)
+            #expect(work.params["prompt"]?.stringValue?.hasPrefix("Replace the bright magenta area with a red mug.") == true)
+            #expect(before.result?.effective["model_params"]?["masked_edit"] == nil)
+
+            // Extend: the padded canvas as it is, the new border as the mask; LaMa still bridges the seam.
+            let extended = try await probe.succeed(JobRequest(operation: "image.extend", inputs: ["image": image(), "prompt": .text("more sky")],
+                                                              params: ["canvas": ["left": 0, "top": 0, "right": 32, "bottom": 0]], model: "fibo-2-dev"))
+            let runs = host.calls.withLock { Array($0.suffix(2)) }
+            #expect(runs.map(\.route.id) == ["fibo-2-dev", "lama-inpaint"])
+            #expect(try marked(runs[0].inputs["images"]?.first) == 0)
+            let border = try Media.mask(ModelMatte(data: try #require(runs[0].inputs["mask"]?.first).data), width: 96, height: 48)
+            #expect(border.values[10 * 96 + 60] == 0 && border.values[10 * 96 + 70] == 255)
+            #expect(runs[0].params["prompt"] == "Continue the scene seamlessly into the masked area, showing more sky. Keep everything else unchanged.")
+            #expect(extended.result?.outputs.first?.width == 96 && extended.result?.effective["model_params"]?["masked_edit"] == true)
+            #expect(!extended.warnings.contains { $0.code == "model_fallback" })
+            let klein = try await probe.succeed(JobRequest(operation: "image.extend", inputs: ["image": image(), "prompt": .text("more sky")],
+                                                           params: ["canvas": ["left": 0, "top": 0, "right": 32, "bottom": 0]], model: "klein-4b"))
+            let marks = host.calls.withLock { Array($0.suffix(2)) }
+            #expect(marks[0].route.id == "klein-4b" && marks[0].inputs["mask"] == nil)
+            #expect(try marked(marks[0].inputs["images"]?.first) == 32 * 48)
+            #expect(klein.result?.effective["model_params"]?["masked_edit"] == nil)
+        }
+        // A model that hands the area back twice: LaMa fills it, and the warning says why. No marker check ran.
+        let idle = FakeHost(FakeHost.catalog + [FakeHost.maskedEditor()], echoEdits: ["fibo-2-dev"])
+        try await withEngine(host: idle) { probe in
+            let job = try await probe.succeed(fill("fibo-2-dev"))
+            #expect(idle.calls.withLock { $0.map(\.route.id) } == ["fibo-2-dev", "fibo-2-dev", "lama-inpaint"])
+            #expect(idle.calls.withLock { $0.prefix(2).map(\.seed) } == [11, 12])
+            #expect(job.warnings.map(\.code) == ["model_fallback"])
+            #expect(job.warnings.first?.message.contains("handed the area back unchanged twice") == true)
+            #expect(job.result?.effective["model_params"]?["fallback"] == "lama-inpaint")
+            #expect(job.result?.effective["model_params"]?["rejected"] == "unchanged")
+        }
+        // A result at another framing than the one asked for can't be laid over the mask.
+        #expect(MaskedEdit.reframed(1024, 1024, asked: (1024, 768)) && !MaskedEdit.reframed(512, 384, asked: (1024, 768)))
+        #expect(!MaskedEdit.reframed(1008, 768, asked: (1024, 768)))
     }
 
     @Test("A host's MES error reaches the client with its code; anything else is engine_error")

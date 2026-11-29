@@ -22,7 +22,10 @@ import MESEngineCore
 ///   the profile, its version, the outcome, the backbone and the seed.
 /// - **Licence policy.** Under `policy.license: commercial-use` a backbone whose terms don't allow it is skipped, with
 ///   `helper_skipped_by_policy` (Base §10.3).
-/// - **Edits** need a rewriter that sees the input image (E4), so an edit's instruction goes as typed (`needs_vision`).
+/// - **Edits**: the enhancer decides (AB-A-0303). Most profiles' rewriter would need to see the input image (E4): their
+///   `skip` answers `needs_vision` and the instruction goes as typed. A profile that rewrites an instruction from its
+///   words alone (Fibo 2.0's) doesn't answer that, and its edit is rewritten like a prompt: `effective.instruction`,
+///   `prompt_rewritten`, the backbone a helper. `image.edit` declares `prompt_enhance` while such a profile's backbone is on.
 /// - **FLUX 3 Klein** keeps BFL's own upsampler, inside its package: not a helper, and its rewrite isn't handed back. The
 ///   mode switches it per request through the package's `upsample` key; `MLXIMG_FLUX3_UPSAMPLER` sets it for the whole
 ///   engine, and `off` there loads none.
@@ -38,8 +41,8 @@ public enum PromptEnhancement {
     public static let operations: Set<String> = ["image.generate", "image.edit"]
     /// The preview operation (Image §3.1).
     public static let preview = "image.enhance_prompt"
-    /// The operations a preview can be for: those the enhancer rewrites without seeing an image (an edit's rewriter
-    /// needs vision, E4). The first is the default `target_operation`.
+    /// The operations a preview can be for. The first is the default `target_operation`. `image.edit` isn't one: most
+    /// profiles' edit rewriter needs vision (E4), and the few that rewrite from the words alone aren't previewed yet.
     public static let previewTargets = ["image.generate"]
 
     typealias Mode = ImageProfile.PromptEnhanceMode
@@ -88,6 +91,15 @@ public enum PromptEnhancement {
 }
 
 extension PromptEnhancing {
+    /// Whether `model`'s profile rewrites an edit's instruction from its words alone (AB-A-0303): asked of `skip`, which
+    /// answers `needs_vision` for a profile whose rewriter would need the image, and `no_instruction` for one with no
+    /// edit rewrite. It reads only the profile, so the probe's text doesn't matter.
+    public func rewritesEdits(forModel model: String) -> Bool {
+        guard model != PromptEnhancement.flux3, let profile = profile(forModel: model) else { return false }
+        let answer = skip("edit", profile: profile, task: .imageEdit, always: true)
+        return answer != .needsVision && answer != .noInstruction
+    }
+
     /// The backbone that rewrites prompts for `model`, or nil when it has no profile (or keeps its own upsampler).
     public func backbone(forModel model: String) -> String? { profile(forModel: model)?.backbone }
 
@@ -216,19 +228,18 @@ extension RunPlan {
         }
         var record = PromptEnhancement.Record(outcome: "off", profile: profile.id, version: profile.version)
         guard mode != .off else { return (prompt, record) }
-        if task.needsVision {
-            if mode == .on {
-                warn(ImageProfile.WarningCode.promptEnhanceIgnored, "Edit instructions aren't enhanced yet: the rewriter would "
-                     + "need to see the image. The instruction was used as typed.", param: enhanceParam)
-            }
-            record.outcome = PromptOutcome.needsVision.rawValue
-            return (prompt, record)
-        }
 
         // Would the enhancer call the backbone at all? Its decision reads only the prompt and the profile, so a prompt that
-        // goes as typed (an optional profile under auto, a detailed or structured prompt) never loads the backbone.
+        // goes as typed (an optional profile under auto, a detailed or structured prompt) never loads the backbone. An
+        // edit is the enhancer's to decide too (AB-A-0303): `needs_vision` from a profile whose rewriter would have to see
+        // the image, nil from one that rewrites the instruction from its words alone.
         let always = mode == .on
         if let skip = enhancer.skip(prompt, profile: profile, task: task, always: always) {
+            if skip == .needsVision, mode == .on {
+                warn(ImageProfile.WarningCode.promptEnhanceIgnored, "The \(profile.title) profile doesn't rewrite edit "
+                     + "instructions: its rewriter would need to see the image. The \(param) was used as typed.",
+                     param: enhanceParam)
+            }
             record.outcome = skip.rawValue
             return (prompt, record)
         }

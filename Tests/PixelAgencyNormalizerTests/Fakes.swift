@@ -17,9 +17,12 @@ final class FakeHost: ModelHost {
     let failure: (any Error & Sendable)?
     /// Layers a decomposer returns beyond the count it was asked for (a model that misses the count).
     let extraLayers: Int
+    /// Edit models that hand their first image back as it is (a model that paints nothing).
+    let echoEdits: Set<String>
 
-    init(_ cards: [ModelCard] = FakeHost.catalog, failure: (any Error & Sendable)? = nil, extraLayers: Int = 0) {
-        self.cards = cards; self.failure = failure; self.extraLayers = extraLayers
+    init(_ cards: [ModelCard] = FakeHost.catalog, failure: (any Error & Sendable)? = nil, extraLayers: Int = 0,
+         echoEdits: Set<String> = []) {
+        self.cards = cards; self.failure = failure; self.extraLayers = extraLayers; self.echoEdits = echoEdits
     }
 
     func models() async -> [ModelCard] { cards }
@@ -49,6 +52,8 @@ final class FakeHost: ModelHost {
         case .textToImage:
             let shade = CGFloat(work.seed % 251) / 255
             return .image(Self.solid(work.width ?? 1024, work.height ?? 1024, red: shade, green: 0.5, blue: 1 - shade))
+        case .imageEdit where echoEdits.contains(work.route.id):
+            return .image(first!)
         case .imageEdit:
             return .image(Self.solid(max(16, w / 2), max(16, h / 2), red: 0.2, green: 0.8, blue: 0.2))   // its own size
         case .imageInpaint:
@@ -124,6 +129,13 @@ final class FakeHost: ModelHost {
         var card = model(id, [.layerDecompose], gb: 8)
         card.maxLayerCount = maxLayers
         card.producesComposite = composite
+        return card
+    }
+
+    /// An edit model trained to repaint a masked region (`ModelCard.maskedEdit`): Bria Fibo 2.0's shape.
+    static func maskedEditor(_ id: String = "fibo-2-dev") -> ModelCard {
+        var card = model(id, [.textToImage, .imageEdit], guidance: 1, gb: 10)
+        card.maskedEdit = true
         return card
     }
 
@@ -253,5 +265,34 @@ final class FakeEnhancer: PromptEnhancing {
                  backbone: ModelRoute) async throws -> PromptRewrite {
         calls.withLock { $0.append(backbone.id) }
         return PromptRewrite(prompt: Self.rewrite, outcome: .enhanced)
+    }
+}
+
+/// Two profiles on the fake host's `tiny-llm`: Fibo 2.0's, which rewrites an edit's instruction from its words alone
+/// (AB-A-0303), and Klein 4B's, whose edit rewriter would need to see the image.
+final class EditEnhancer: PromptEnhancing {
+    static let rewrite = #"{"edit_instruction": "Make the lighthouse green."}"#
+    let calls = Mutex<[PromptTask]>([])
+    let asked = Mutex<[String]>([])
+
+    var backboneIDs: [String] { ["tiny-llm"] }
+    var profiles: [PromptProfile] {
+        [PromptProfile(id: "fibo2", version: 1, title: "Fibo 2.0", models: ["fibo-2-dev"], policy: .recommended, structured: true,
+                       backbone: "tiny-llm"),
+         PromptProfile(id: "klein", version: 1, title: "Klein", models: ["klein-4b"], policy: .recommended, backbone: "tiny-llm")]
+    }
+    func profile(forModel model: String) -> PromptProfile? { profiles.first { $0.models.contains(model) } }
+
+    func skip(_ prompt: String, profile: PromptProfile, task: PromptTask, always: Bool) -> PromptOutcome? {
+        if task == .imageEdit { asked.withLock { $0.append(profile.id) } }
+        return task.needsVision && profile.id != "fibo2" ? .needsVision : nil
+    }
+
+    func enhance(_ prompt: String, profile: PromptProfile, task: PromptTask, always: Bool,
+                 targetSize: (width: Int, height: Int)?, seed: UInt64, timeout: Duration,
+                 backbone: ModelRoute) async throws -> PromptRewrite {
+        calls.withLock { $0.append(task) }
+        return PromptRewrite(prompt: task == .imageEdit ? Self.rewrite : FakeEnhancer.rewrite, outcome: .enhanced,
+                             suggestedSize: SuggestedSize(aspectRatio: "16:9"))
     }
 }

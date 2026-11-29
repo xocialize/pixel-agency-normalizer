@@ -271,8 +271,11 @@ public struct ImageNormalizer: MediaEngine {
         // Prompt enhancement (Image §1.9): `prompt_enhance` wherever the engine may rewrite the prompt or instruction.
         let offeredAdapters = Set(offers.flatMap { ($0.adapters ?? []).map(\.id) })
         let adaptersRewrite = candidates.flatMap(\.adapters).contains { offeredAdapters.contains($0.id) && Adapters.rewrites($0) }
-        let enhancesHere = spec.operation == "image.generate"
-            && candidates.contains { enhancer?.backbone(forModel: $0.id).map(backbones.contains) == true }
+        // On edit, only for a model whose profile rewrites an instruction from its words alone (AB-A-0303).
+        let enhancesHere = candidates.contains { info in
+            guard enhancer?.backbone(forModel: info.id).map(backbones.contains) == true else { return false }
+            return spec.operation == "image.generate" || enhancer?.rewritesEdits(forModel: info.id) == true
+        }
         let upsamples = offers.contains { $0.id == PromptEnhancement.flux3 }
         let rewrites = PromptEnhancement.operations.contains(spec.operation) && (enhancesHere || upsamples || adaptersRewrite)
         var tiers = Set(offers.filter { $0.namedOnly != true }.flatMap(\.qualityTiers))
@@ -420,7 +423,13 @@ public struct ImageNormalizer: MediaEngine {
     func offerNotes(_ id: String, operation: String, backbones: Set<String>) -> String? {
         if operation == PromptEnhancement.preview { return enhancer?.previewNote(id) }
         let enhancing = enhancer?.backbone(forModel: id).map(backbones.contains) == true
-        let prompts = enhancing && operation == "image.generate" ? enhancer?.note(forModel: id) : nil
+        var prompts = enhancing && operation == "image.generate" ? enhancer?.note(forModel: id) : nil
+        if enhancing, operation == "image.edit", enhancer?.rewritesEdits(forModel: id) == true,
+           let profile = enhancer?.profile(forModel: id) {
+            prompts = "The engine rewrites the instruction with the \(profile.title) profile on \(profile.backbone) before "
+                + "it runs, from its words alone; the rewrite is reported in effective.instruction, and prompt_enhance off "
+                + "sends it as typed."
+        }
         let parts = [Self.notes[id], prompts].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }

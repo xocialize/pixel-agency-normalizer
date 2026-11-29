@@ -105,6 +105,40 @@ is black. `mask` and `extract` then cover the subject alone.
 Measured here on the fake host only (IMAGE-020 and IMAGE-021 pass, with a box and with points). Not run in this
 repository: real models. Gaea checks it with the Forge pack on mlx-3d's two hard pictures (AB-A-0292).
 
+**The enhancer decides about an edit** (0.5.0, AB-A-0303). `RunPlan.rewrite` used to report `needs_vision` for every
+`image.edit` before asking the enhancer. Now `PromptEnhancing.skip` is asked with `task: .imageEdit`, like a prompt.
+- A profile whose rewriter would have to see the image answers `.needsVision`, and the instruction goes as typed, as
+  before. Under `prompt_enhance: on` the `prompt_enhance_ignored` warning names that profile.
+- A profile that rewrites an instruction from its words alone (prompt-enhance-kit 0.8.0's `fibo2`, for Bria Fibo 2.0)
+  answers nil, and `enhance` is called with `task: .imageEdit`. The rewrite is `effective.instruction`, with
+  `prompt_rewritten`, the backbone in `provenance.helpers`, and `model_params.prompt_enhancement.outcome: enhanced`.
+  The backbone runs before the edit model loads, as on generate. An edit never takes its size from a rewrite.
+- `image.edit` declares `prompt_enhance`, and such a model's offer has a note, while the backbone of a profile that
+  rewrites edits is on (`PromptEnhancing.rewritesEdits(forModel:)`, a probe of `skip`). Other hosts' descriptors are
+  unchanged.
+- **For hosts:** the normalizer no longer stops edits itself, so an enhancer's `skip` must answer `.needsVision` for
+  an edit it can't rewrite. One that answers nil has `enhance` called.
+- `image.enhance_prompt` still previews `image.generate` only.
+
+**Fill and extend through an edit model's own mask** (0.5.0, AB-A-0299). A host sets `ModelCard.maskedEdit` on an
+`imageEdit` model trained to repaint a masked region (Bria Fibo 2.0). When `image.fill` or `image.extend` runs on such
+a model:
+- No magenta marker is drawn. `ModelWork.inputs["images"]` is the picture as it is (extend: the padded canvas), and
+  `inputs["mask"]` is one image at the same size, white where the model repaints.
+- The instruction (`params["prompt"]`) is the request's prompt as typed. Without a prompt a fill sends "Fill the masked
+  area so it blends seamlessly…", and an extend sends "Continue the scene seamlessly into the masked area[, showing
+  <prompt>]…". It isn't passed through prompt enhancement (fill and extend have no `prompt_enhance`).
+- The result is resized to the canvas, harmonized and composited through the request's mask as before, and an extend's
+  seam is still bridged by LaMa. `effective.model_params.masked_edit` is true.
+- With no marker to look for, a result is unusable when its aspect ratio is more than 2% off the one asked for
+  (`framing`: the model cropped, so its pixels don't line up with the mask), when a fill's region comes back as it was
+  (`unchanged`: mean change under 1 of 255), or when an extend leaves a new side dark (`dark`). It is retried once with
+  the next seed, then LaMa fills, with `model_fallback` saying which.
+- A model without the fact runs exactly as before. `image.erase` is unchanged.
+
+Both measured here on the fake host only (18 tests). Not run in this repository: real models. Gaea checks them with
+Fibo 2.0 (AB-T-0496, AB-A-0299).
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE).

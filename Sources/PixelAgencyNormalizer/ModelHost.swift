@@ -104,17 +104,23 @@ public struct ModelCard: Sendable, Equatable, Identifiable {
     /// A `layerDecompose` model returns its own composite of the canvas (`ModelResult.layers`' `composite`), so
     /// `image.decompose` offers the `composite` output.
     public var producesComposite: Bool
+    /// An `imageEdit` model takes a mask itself: it was trained to repaint only a masked region (Bria Fibo 2.0's masked
+    /// edit). `image.fill` and `image.extend` then send it the picture as it is in `ModelWork.inputs["images"]` and the
+    /// region in `inputs["mask"]` (one image at the picture's size, white = repaint), with an instruction that says what
+    /// goes there, instead of showing it the region in magenta (AB-A-0299). The host's model must return the picture's
+    /// own framing.
+    public var maskedEdit: Bool
 
     public init(id: String, displayName: String, capabilities: [ModelCapability], maturity: Maturity = .prod,
                 license: License, sourceRepo: String = "", revision: String = "", envelope: Envelope,
                 defaults: Defaults = .init(), footprintBytes: UInt64? = nil, downloaded: Bool = false,
                 problem: String? = nil, requestKeys: [String] = [], adapters: [Adapter] = [],
-                maxLayerCount: Int? = nil, producesComposite: Bool = false) {
+                maxLayerCount: Int? = nil, producesComposite: Bool = false, maskedEdit: Bool = false) {
         self.id = id; self.displayName = displayName; self.capabilities = capabilities; self.maturity = maturity
         self.license = license; self.sourceRepo = sourceRepo; self.revision = revision; self.envelope = envelope
         self.defaults = defaults; self.footprintBytes = footprintBytes; self.downloaded = downloaded
         self.problem = problem; self.requestKeys = requestKeys; self.adapters = adapters
-        self.maxLayerCount = maxLayerCount; self.producesComposite = producesComposite
+        self.maxLayerCount = maxLayerCount; self.producesComposite = producesComposite; self.maskedEdit = maskedEdit
     }
 
     /// Chosen when a request names no model: permissive and production. Others run only when named.
@@ -307,7 +313,8 @@ public struct ModelWork: Sendable {
     /// `layerDecompose` takes `prompt` (the layer plan, when the request has one), `layerCount` (when the request or its
     /// plan states one; else the model's default) and `resolution` (the working bucket: 512 at draft; absent, the model's).
     public var params: [String: JSONValue]
-    /// Images by input name: `image`, `images`, `mask`, and an IC adapter's `adapter<n>.<role>`.
+    /// Images by input name: `image`, `images`, `mask`, and an IC adapter's `adapter<n>.<role>`. An `imageEdit` run has a
+    /// `mask` only for a model whose card says `maskedEdit`.
     public var inputs: [String: [ModelImage]]
     /// Package keys the route declares (`ModelRoute.requestKeys`).
     public var metaData: [String: JSONValue]?
