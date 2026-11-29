@@ -268,8 +268,8 @@ final class FakeEnhancer: PromptEnhancing {
     }
 }
 
-/// Two profiles on the fake host's `tiny-llm`: Fibo 2.0's, which rewrites an edit's instruction from its words alone
-/// (AB-A-0303), and Klein 4B's, whose edit rewriter would need to see the image.
+/// Profiles on the fake host's `tiny-llm`: Fibo 2.0's, which rewrites an edit's instruction from its words alone
+/// (AB-A-0303), Klein 4B's, whose edit rewriter would need to see the image, and Mage's, which has no edit rewrite.
 final class EditEnhancer: PromptEnhancing {
     static let rewrite = #"{"edit_instruction": "Make the lighthouse green."}"#
     let calls = Mutex<[PromptTask]>([])
@@ -279,12 +279,15 @@ final class EditEnhancer: PromptEnhancing {
     var profiles: [PromptProfile] {
         [PromptProfile(id: "fibo2", version: 1, title: "Fibo 2.0", models: ["fibo-2-dev"], policy: .recommended, structured: true,
                        backbone: "tiny-llm"),
-         PromptProfile(id: "klein", version: 1, title: "Klein", models: ["klein-4b"], policy: .recommended, backbone: "tiny-llm")]
+         PromptProfile(id: "klein", version: 1, title: "Klein", models: ["klein-4b"], policy: .recommended, backbone: "tiny-llm"),
+         PromptProfile(id: "mage", version: 1, title: "Mage", models: ["mage-flow-edit-turbo"], policy: .recommended, backbone: "tiny-llm")]
     }
     func profile(forModel model: String) -> PromptProfile? { profiles.first { $0.models.contains(model) } }
 
     func skip(_ prompt: String, profile: PromptProfile, task: PromptTask, always: Bool) -> PromptOutcome? {
         if task == .imageEdit { asked.withLock { $0.append(profile.id) } }
+        // Mage's profile has no edit rewrite at all, as the kit answers for a profile without that instruction.
+        if task == .imageEdit, profile.id == "mage" { return .noInstruction }
         return task.needsVision && profile.id != "fibo2" ? .needsVision : nil
     }
 

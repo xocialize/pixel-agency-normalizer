@@ -235,10 +235,11 @@ extension RunPlan {
         // the image, nil from one that rewrites the instruction from its words alone.
         let always = mode == .on
         if let skip = enhancer.skip(prompt, profile: profile, task: task, always: always) {
-            if skip == .needsVision, mode == .on {
+            // An edit asked for with `on` and left alone says why, as it always has.
+            if mode == .on, skip == .needsVision || (task == .imageEdit && skip == .noInstruction) {
+                let why = skip == .needsVision ? ": its rewriter would need to see the image" : ""
                 warn(ImageProfile.WarningCode.promptEnhanceIgnored, "The \(profile.title) profile doesn't rewrite edit "
-                     + "instructions: its rewriter would need to see the image. The \(param) was used as typed.",
-                     param: enhanceParam)
+                     + "instructions\(why). The \(param) was used as typed.", param: enhanceParam)
             }
             record.outcome = skip.rawValue
             return (prompt, record)

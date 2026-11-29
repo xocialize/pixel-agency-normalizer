@@ -377,6 +377,17 @@ struct NormalizerTests {
             #expect(on.warnings.first?.message.contains("need to see the image") == true)
             #expect(host.calls.withLock { $0.last?.params["prompt"] } == "make it green")
             #expect(enhancer.calls.withLock { $0.count } == 1)
+            // A profile with no edit rewrite at all: as typed, and on still says so.
+            let none = try await probe.succeed(edit("mage-flow-edit-turbo", "on"))
+            #expect(none.result?.effective["model_params"]?["prompt_enhancement"]?["outcome"] == "no_instruction")
+            #expect(none.warnings.map(\.code) == ["prompt_enhance_ignored"] && enhancer.calls.withLock { $0.count } == 1)
+            #expect(d.models.first { $0.id == "mage-flow-edit-turbo" }?.notes?.contains("effective.instruction") != true)
+
+            // The descriptor Gaea will serve (prompt_enhance on edit, a masked editor among fill's offers) still conforms.
+            let report = await ConformanceRunner.run(probe)
+            let failed = report.results.filter { $0.status == .fail }.map { "\($0.id): \($0.detail ?? "")" }
+            #expect(failed.isEmpty, "\(failed.joined(separator: "\n"))")
+            #expect(report.conformsToBase && report.conformsToImage == true)
         }
         // With an enhancer whose profiles rewrite no edit, image.edit is as it was: no prompt_enhance.
         try await withEngine(host: FakeHost(), enhancer: FakeEnhancer()) { probe in
@@ -464,6 +475,17 @@ struct NormalizerTests {
         // A result at another framing than the one asked for can't be laid over the mask.
         #expect(MaskedEdit.reframed(1024, 1024, asked: (1024, 768)) && !MaskedEdit.reframed(512, 384, asked: (1024, 768)))
         #expect(!MaskedEdit.reframed(1008, 768, asked: (1024, 768)))
+        // A picture off the model's grid: 500×300 runs at 496×288, and an answer at either size is the picture's framing.
+        let off = FakeHost(FakeHost.catalog + [FakeHost.maskedEditor()], echoEdits: ["fibo-2-dev"])
+        try await withEngine(host: off) { probe in
+            let job = try await probe.succeed(JobRequest(
+                operation: "image.fill", inputs: ["image": image(Fixtures.png(width: 500, height: 300)),
+                                                  "mask": .one(.inline(mediaType: "image/png", data: Fixtures.mask(width: 500, height: 300)))],
+                params: ["seed": 1], model: "fibo-2-dev"))
+            #expect(MaskedEdit.reframed(500, 300, asked: (496, 288)))
+            #expect(off.calls.withLock { $0.first?.width } == 496 && off.calls.withLock { $0.first?.height } == 288)
+            #expect(job.result?.effective["model_params"]?["rejected"] == "unchanged", "the echo is unchanged, not reframed")
+        }
     }
 
     @Test("A host's MES error reaches the client with its code; anything else is engine_error")

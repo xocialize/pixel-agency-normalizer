@@ -564,7 +564,7 @@ struct RunPlan {
     /// composites it with the mask, so only the region changes.
     ///
     /// What counts as an unusable result, with no marker to check (`MaskedEdit.problem`): another framing than the one
-    /// asked for (the model cropped to an aspect ratio of its own, so its pixels no longer line up with the mask), a
+    /// asked for or the canvas's (the model cropped to an aspect ratio of its own, so its pixels no longer line up with the mask), a
     /// region handed back as it was, or, on extend (`parts`: one per new side), a side left dark. Such a result is retried
     /// once with the next seed; after that the caller falls back to LaMa.
     mutating func paintMasked(_ canvas: Pixels, region: Mask, instruction: String, parts: [Mask]? = nil) async throws -> MaskedPainting {
@@ -580,7 +580,9 @@ struct RunPlan {
                                                     inputs: ["images": [Media.modelImage(canvas)], "mask": [Media.modelImage(region)]],
                                                     metaData: writtenPromptKeys(route), seed: base + UInt64(attempt),
                                                     width: fitted.width, height: fitted.height))
+            // The size asked for (the envelope's fit) or the canvas's own: a host may hand back either.
             let reframed = MaskedEdit.reframed(answer.width, answer.height, asked: fitted)
+                && MaskedEdit.reframed(answer.width, answer.height, asked: (canvas.width, canvas.height))
             let result = answer.resized(canvas.width, canvas.height)
             guard let found = reframed ? "framing" : MaskedEdit.problem(result, canvas: canvas, region: region, extendSides: parts) else {
                 seedUsed = base + UInt64(attempt)

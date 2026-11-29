@@ -108,7 +108,8 @@ repository: real models. Gaea checks it with the Forge pack on mlx-3d's two hard
 **The enhancer decides about an edit** (0.5.0, AB-A-0303). `RunPlan.rewrite` used to report `needs_vision` for every
 `image.edit` before asking the enhancer. Now `PromptEnhancing.skip` is asked with `task: .imageEdit`, like a prompt.
 - A profile whose rewriter would have to see the image answers `.needsVision`, and the instruction goes as typed, as
-  before. Under `prompt_enhance: on` the `prompt_enhance_ignored` warning names that profile.
+  before. Under `prompt_enhance: on` the `prompt_enhance_ignored` warning names that profile (0.5.1: also for a
+  profile that answers `.noInstruction` for an edit).
 - A profile that rewrites an instruction from its words alone (prompt-enhance-kit 0.8.0's `fibo2`, for Bria Fibo 2.0)
   answers nil, and `enhance` is called with `task: .imageEdit`. The rewrite is `effective.instruction`, with
   `prompt_rewritten`, the backbone in `provenance.helpers`, and `model_params.prompt_enhancement.outcome: enhanced`.
@@ -130,13 +131,13 @@ a model:
   <prompt>]…". It isn't passed through prompt enhancement (fill and extend have no `prompt_enhance`).
 - The result is resized to the canvas, harmonized and composited through the request's mask as before, and an extend's
   seam is still bridged by LaMa. `effective.model_params.masked_edit` is true.
-- With no marker to look for, a result is unusable when its aspect ratio is more than 2% off the one asked for
-  (`framing`: the model cropped, so its pixels don't line up with the mask), when a fill's region comes back as it was
+- With no marker to look for, a result is unusable when its aspect ratio is more than 2% off both the size asked for
+  (`ModelWork.width` and `height`, the canvas fitted to the model's envelope) and the canvas's own (`framing`: the model cropped, so its pixels don't line up with the mask), when a fill's region comes back as it was
   (`unchanged`: mean change under 1 of 255), or when an extend leaves a new side dark (`dark`). It is retried once with
   the next seed, then LaMa fills, with `model_fallback` saying which.
 - A model without the fact runs exactly as before. `image.erase` is unchanged.
 
-Both measured here on the fake host only (18 tests). Not run in this repository: real models. Gaea checks them with
+Both measured here on the fake host only (18 tests; 0.5.1 also runs the conformance suite over a host with both). Not run in this repository: real models. Gaea checks them with
 Fibo 2.0 (AB-T-0496, AB-A-0299).
 
 ## Licence
