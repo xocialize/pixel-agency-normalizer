@@ -17,6 +17,9 @@ struct RunPlan {
     var helpers: [HelperRef] = []
     /// The pinned commits of the weights that ran, by model or adapter id, for provenance's `revision` fields.
     var revisions: [String: String] = [:]
+    /// The model that produced the output when it isn't the job's: the inpainter, after a fallback (Base §10.1, MES RFC
+    /// 0012). Provenance then names it as the model, and the job's model as `substituted_for`.
+    var producedBy: ModelRef?
     /// Models this job admitted to memory (ENG-3), released when it ends.
     var admitted: [ModelRoute] = []
     /// The size a structured rewrite suggested (SenseNova's canvas), used when the request names none.
@@ -50,7 +53,7 @@ struct RunPlan {
         }
         if !modelParams.isEmpty { effective["model_params"] = .object(modelParams) }
         return MESEngineCore.RunOutput(outputs: outputs, effective: effective, seed: seedUsed.map { Int($0) }, warnings: warnings,
-                                       helpers: helpers, revisions: revisions)
+                                       helpers: helpers, revisions: revisions, producedBy: producedBy)
     }
 
     /// `revision` when it pins a commit (40 hex digits), not a branch.
@@ -399,7 +402,7 @@ struct RunPlan {
             return [try write(FillRoute.composite(result: result, over: original, mask: mask), name: "image")]
         }
         if !prompt.isEmpty {
-            warn("prompt_ignored", "\(context.model.title) fills from the surrounding picture; the prompt isn't used.", param: "prompt")
+            warn(ImageProfile.WarningCode.promptIgnored, "\(context.model.title) fills from the surrounding picture; the prompt isn't used.", param: "prompt")
         }
         let route = try await route(.imageInpaint)
         record(route)
@@ -411,10 +414,27 @@ struct RunPlan {
 
     /// The edit model left its region unpainted (the marker colour is still there, twice; or, through its own mask,
     /// `MaskedEdit.problem`): LaMa fills it instead, so the marker never reaches an output.
+    ///
+    /// The inpainter then produced every new pixel, so it is the result's model (Base §10.1, MES RFC 0012; AB-A-0358):
+    /// `producedBy` names it, and provenance names the job's model as `substituted_for`. It is held to the request's
+    /// policy first, as the job's model was. No seed is reported: the inpainter uses none.
     mutating func fallBack(_ canvas: Pixels, hole: Mask, because: String? = nil) async throws -> Pixels {
-        warn("model_fallback", "\(context.model.title) \(because ?? "didn't paint the area usably twice"); LaMa filled it instead.")
-        let lama = try await route(.imageInpaint, helper: true)
+        let chosen = try await normalizer.host.route(.imageInpaint, model: nil)
+        guard let card = await normalizer.host.model(chosen.id) else {
+            throw NormalizerError.engine("The host routes \(chosen.id) to fill the area and lists no such model.")
+        }
+        let license = ImageNormalizer.license(card)
+        if !context.policy.allows(license) {
+            throw MESError(.policyUnmet, "\(context.model.title) \(because ?? "didn't paint the area usably twice"), and "
+                           + "\(chosen.displayName) (\(license.spdx)), which would fill it instead, doesn't satisfy the request's licence policy.",
+                           reason: "\(chosen.id): \(license.spdx)", param: "policy")
+        }
+        let lama = try await route(.imageInpaint, named: chosen.id)
+        warn(BaseWarningCode.modelFallback, "\(context.model.title) \(because ?? "didn't paint the area usably twice"); "
+             + "\(lama.displayName) filled it instead.")
         modelParams["fallback"] = .string(lama.id)
+        producedBy = ModelRef(id: lama.id, title: lama.displayName, revision: Self.pinned(lama.revision), license: license)
+        seedUsed = nil
         return try image(try await invoke(lama, params: [:], inputs: ["image": [Media.modelImage(canvas)], "mask": [Media.modelImage(hole)]]))
     }
 
@@ -503,15 +523,31 @@ struct RunPlan {
             // The edit model continued its own re-rendering of the picture, so its border can meet the original out of
             // step (a trunk a little to one side). LaMa bridges a thin band on the new side of the seam from both
             // sides' context; the original's pixels stay as they are.
+            // The inpainter shaped the result without producing it, so it is a helper with the role `seam` (Image §4, MES
+            // RFC 0012; AB-A-0358), under the request's policy as any helper is: one the policy doesn't allow is left
+            // out, and the border stays as the edit model painted it.
             let band = FillRoute.seamBand(of: mask, width: max(8, max(canvas.width, canvas.height) / 48))
-            let lama = try await route(.imageInpaint, helper: true)
-            modelParams["seam"] = .string(lama.id)
-            let bridged = try image(try await invoke(lama, params: [:], inputs: ["image": [Media.modelImage(painted)],
-                                                                                 "mask": [Media.modelImage(band)]]))
-            result = FillRoute.composite(result: bridged, over: painted, mask: band)
+            let chosen = try await normalizer.host.route(.imageInpaint, model: nil)
+            guard let card = await normalizer.host.model(chosen.id) else {
+                throw NormalizerError.engine("The host routes \(chosen.id) to bridge the seam and lists no such model.")
+            }
+            let license = ImageNormalizer.license(card)
+            if !context.policy.allows(license) {
+                warn(BaseWarningCode.helperSkippedByPolicy, "\(chosen.displayName) (\(license.spdx)) would bridge the seam, and doesn't "
+                     + "satisfy the request's licence policy; the border is as \(context.model.title) painted it.")
+                result = painted
+            } else {
+                let lama = try await route(.imageInpaint, named: chosen.id)
+                modelParams["seam"] = .string(lama.id)
+                let bridged = try image(try await invoke(lama, params: [:], inputs: ["image": [Media.modelImage(painted)],
+                                                                                     "mask": [Media.modelImage(band)]]))
+                helpers.append(HelperRef(id: lama.id, title: lama.displayName, revision: Self.pinned(lama.revision),
+                                         license: license, role: ImageProfile.HelperRole.seam))
+                result = FillRoute.composite(result: bridged, over: painted, mask: band)
+            }
         } else {
             if !prompt.isEmpty {
-                warn("prompt_ignored", "\(context.model.title) extends from the picture itself; the prompt isn't used.", param: "prompt")
+                warn(ImageProfile.WarningCode.promptIgnored, "\(context.model.title) extends from the picture itself; the prompt isn't used.", param: "prompt")
             }
             let route = try await route(.imageInpaint)
             record(route)
@@ -620,7 +656,7 @@ struct RunPlan {
             let input = try load("image")
             let scale = context.param("scale")?.intValue ?? 2
             guard creative.creativity > 0 else {
-                if !creative.prompt.isEmpty { warn("prompt_ignored", "Realistic (creativity 0) takes no prompt.", param: Creative.name) }
+                if !creative.prompt.isEmpty { warn(ImageProfile.WarningCode.promptIgnored, "Realistic (creativity 0) takes no prompt.", param: Creative.name) }
                 let result = try await upscaled(input, scale: scale, named: Creative.realistic)
                 effective["scale"] = .number(Double(scale))
                 return [try write(keepAlpha(result, input: input), name: "image")]
@@ -731,7 +767,7 @@ struct RunPlan {
     mutating func sameSize() async throws -> [ProducedOutput] {
         let input = try load("image")
         if let prompt = context.input("prompt")?.text, !prompt.isEmpty {
-            warn("prompt_ignored", "\(context.model.title) corrects exposure; the prompt isn't used.", param: "prompt")
+            warn(ImageProfile.WarningCode.promptIgnored, "\(context.model.title) corrects exposure; the prompt isn't used.", param: "prompt")
         }
         let route = try await route(spec.capability)
         record(route)

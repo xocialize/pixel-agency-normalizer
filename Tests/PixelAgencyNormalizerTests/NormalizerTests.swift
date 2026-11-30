@@ -428,6 +428,118 @@ struct NormalizerTests {
         }
     }
 
+    @Test("fill and extend offers say whether they use the prompt: an edit model true, an inpainter false, and none true without an edit model (AB-A-0359)")
+    func offersSayWhetherTheyUseThePrompt() async throws {
+        func uses(_ probe: Probe, _ operation: String) throws -> [String: Bool?] {
+            let d = try #require(probe.descriptor(operation))
+            return Dictionary(uniqueKeysWithValues: d.models.map { ($0.id, $0.supports(ImageProfile.SupportsKey.prompt)?.boolValue) })
+        }
+        // An inpainter alone (Gaea with the Forge pack only): no offer says it uses a prompt.
+        let inpainterOnly = FakeHost.catalog.filter { !$0.capabilities.contains(.imageEdit) }
+        try await withEngine(host: FakeHost(inpainterOnly)) { probe in
+            #expect(try uses(probe, "image.fill") == ["lama-inpaint": false])
+            #expect(try uses(probe, "image.extend") == ["lama-inpaint": false])
+            // A prompted fill still runs there, and says the prompt did nothing.
+            let job = try await probe.succeed(JobRequest(operation: "image.fill", inputs: [
+                "image": image(), "mask": .one(.inline(mediaType: "image/png", data: Fixtures.mask())), "prompt": .text("a small cactus")]))
+            #expect(job.warnings.map(\.code) == [ImageProfile.WarningCode.promptIgnored] && job.result?.provenance.model.id == "lama-inpaint")
+            #expect(job.result?.provenance.substitutedFor == nil)
+            let report = await ConformanceRunner.run(probe, only: ["IMAGE-022"])
+            #expect(report.results.map(\.status) == [.pass], "\(report.results.map { "\($0.id): \($0.detail ?? "")" })")
+            #expect(report.results.first?.detail == "ran: image.fill lama-inpaint, image.extend lama-inpaint.")
+        }
+        // With edit models beside it (FLUX.2 Klein added): they say so, and the inpainter doesn't.
+        let withKlein = FakeHost.catalog + [FakeHost.model("klein-4b-base", [.textToImage, .imageEdit], guidance: 4, gb: 8)]
+        try await withEngine(host: FakeHost(withKlein)) { probe in
+            for operation in ["image.fill", "image.extend"] {
+                let stated = try uses(probe, operation)
+                #expect(stated["lama-inpaint"] == false && stated["klein-4b"] == true && stated["klein-4b-base"] == true, "\(stated)")
+                #expect(stated.values.allSatisfy { $0 != nil }, "every \(operation) offer states the key: \(stated)")
+            }
+            // Only fill and extend carry the key.
+            for d in probe.operations where !["image.fill", "image.extend"].contains(d.operation) {
+                #expect(d.models.allSatisfy { $0.supports(ImageProfile.SupportsKey.prompt) == nil }, "\(d.operation)")
+            }
+            let report = await ConformanceRunner.run(probe, only: ["IMAGE-022"])
+            #expect(report.results.map(\.status) == [.pass], "\(report.results.map { "\($0.id): \($0.detail ?? "")" })")
+        }
+    }
+
+    @Test("A fallback names the model that painted: provenance.model is the inpainter, substituted_for the chosen model, on fill, extend and erase (AB-A-0358)")
+    func fallbackNamesWhatPainted() async throws {
+        let mask: RequestInput = .one(.inline(mediaType: "image/png", data: Fixtures.mask()))
+        let idle = FakeHost(echoEdits: ["klein-4b", "mage-flow-edit-turbo"])
+        try await withEngine(host: idle) { probe in
+            func check(_ job: Job, chosen: String) {
+                let p = job.result?.provenance
+                #expect(job.plan?.model.id == chosen, "the plan still names the chosen model")
+                #expect(p?.model.id == "lama-inpaint" && p?.model.title == "Lama-Inpaint")
+                #expect(p?.model.license.spdx == "Apache-2.0" && p?.model.revision == String(repeating: "ab", count: 20))
+                #expect(p?.substitutedFor?.id == chosen && p?.helpers == nil && p?.seed == nil)
+                // The fallback is the warning; a prompt the inpainter didn't use is not also prompt_ignored.
+                #expect(job.warnings.map(\.code) == [BaseWarningCode.modelFallback], "\(job.warnings)")
+                #expect(job.result?.effective["model_params"]?["fallback"] == "lama-inpaint")
+            }
+            // A prompted fill with no model named runs on Klein, which hands the marker back twice.
+            let fill = try await probe.succeed(JobRequest(operation: "image.fill", inputs: ["image": image(), "mask": mask, "prompt": .text("a red mug")],
+                                                          params: ["seed": 3]))
+            check(fill, chosen: "klein-4b")
+            // The four-sided prompted extend of AB-A-0358.
+            let extend = try await probe.succeed(JobRequest(operation: "image.extend", inputs: ["image": image(), "prompt": .text("more of the kitchen")],
+                                                            params: ["canvas": ["left": 16, "top": 16, "right": 16, "bottom": 16], "seed": 3]))
+            check(extend, chosen: "klein-4b")
+            #expect(extend.result?.effective["model_params"]?["seam"] == nil, "nothing was bridged: the inpainter filled the border")
+            // Erase by name shares the fallback.
+            let erase = try await probe.succeed(JobRequest(operation: "image.erase", inputs: ["image": image(), "mask": mask],
+                                                           params: ["quality": "best"]))
+            check(erase, chosen: "mage-flow-edit-turbo")
+            // BASE-020 holds for a job that fell back, when the suite's own fill does.
+            let report = await ConformanceRunner.run(probe, only: ["BASE-020", "IMAGE-001"])
+            #expect(report.failed == 0, "\(report.results.map { "\($0.id): \($0.detail ?? "")" })")
+        }
+    }
+
+    @Test("A prompted extend names the inpainter that bridged its seam as a helper with the role seam; a job without a bridge names none (AB-A-0358)")
+    func seamIsAHelper() async throws {
+        try await withEngine { probe in
+            let job = try await probe.succeed(JobRequest(operation: "image.extend", inputs: ["image": image(), "prompt": .text("a wooden chair")],
+                                                         params: ["canvas": ["left": 0, "top": 0, "right": 32, "bottom": 0], "seed": 3]))
+            let p = try #require(job.result?.provenance)
+            #expect(p.model.id == "klein-4b" && p.substitutedFor == nil && p.seed == 3 && job.warnings.isEmpty)
+            #expect(p.helpers == [HelperRef(id: "lama-inpaint", title: "Lama-Inpaint", revision: String(repeating: "ab", count: 20),
+                                            license: ImageNormalizer.license(FakeHost.model("lama-inpaint", [.imageInpaint])),
+                                            role: ImageProfile.HelperRole.seam)])
+            #expect(job.result?.effective["model_params"]?["seam"] == "lama-inpaint")
+            // Without a prompt the inpainter is the job's model, and nothing is a helper.
+            let plain = try await probe.succeed(JobRequest(operation: "image.extend", inputs: ["image": image()],
+                                                           params: ["canvas": ["left": 0, "top": 0, "right": 32, "bottom": 0]]))
+            #expect(plain.result?.provenance.model.id == "lama-inpaint" && plain.result?.provenance.helpers == nil)
+        }
+    }
+
+    @Test("The inpainter is under the request's policy: a fallback it can't serve fails policy_unmet, and a seam it can't bridge is skipped")
+    func inpainterUnderPolicy() async throws {
+        // A host whose only inpainter is research-licensed.
+        let cards = FakeHost.catalog.filter { $0.id != "lama-inpaint" } + [FakeHost.model("lama-inpaint", [.imageInpaint], license: FakeHost.research)]
+        let mask: RequestInput = .one(.inline(mediaType: "image/png", data: Fixtures.mask()))
+        let commercial = Policy(license: .commercialUse)
+        try await withEngine(host: FakeHost(cards, echoEdits: ["klein-4b"], routesRestricted: true)) { probe in
+            let reply = try await probe.wire.json("POST", "jobs", JobRequest(
+                operation: "image.fill", inputs: ["image": image(), "mask": mask, "prompt": .text("a red mug")], model: "klein-4b", policy: commercial))
+            #expect(reply.status == 201)
+            let job = try await probe.settle(try reply.decode(Job.self))
+            #expect(job.outcome == .failed && job.error?.code == "policy_unmet", "\(String(describing: job.error))")
+            #expect(job.error?.message.contains("LicenseRef-Qwen-Research") == true)
+        }
+        try await withEngine(host: FakeHost(cards, routesRestricted: true)) { probe in
+            let job = try await probe.succeed(JobRequest(
+                operation: "image.extend", inputs: ["image": image(), "prompt": .text("more sky")],
+                params: ["canvas": ["left": 0, "top": 0, "right": 32, "bottom": 0]], model: "klein-4b", policy: commercial))
+            #expect(job.warnings.map(\.code) == [BaseWarningCode.helperSkippedByPolicy] && job.result?.provenance.helpers == nil)
+            #expect(job.result?.provenance.model.id == "klein-4b" && job.result?.effective["model_params"]?["seam"] == nil)
+        }
+    }
+
     @Test("fill and extend through an edit model's own mask: the mask reaches a model that declares it and the marker doesn't; a model without it runs as before (AB-A-0299)")
     func maskedEdit() async throws {
         let marker: [UInt8] = [255, 0, 255, 255]

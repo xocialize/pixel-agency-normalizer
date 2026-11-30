@@ -313,6 +313,15 @@ public struct ImageNormalizer: MediaEngine {
                 properties[ImageProfile.Param.subject] = nil
             }
         }
+        // Fill and extend (Image §2.1, MES RFC 0012; AB-A-0359): every offer says whether it uses the prompt. An edit model
+        // paints what the prompt says; an inpainter fills from the picture, and a prompt sent to it warns `prompt_ignored`.
+        // The same test routes the job (`RunPlan.generative`).
+        if ["image.fill", "image.extend"].contains(spec.operation), declaredInputs["prompt"] != nil {
+            for i in offers.indices {
+                let paints = candidates.first { $0.id == offers[i].id }?.capabilities.contains(.imageEdit) ?? false
+                offers[i].supports = (offers[i].supports ?? [:]).merging([ImageProfile.SupportsKey.prompt: .bool(paints)]) { $1 }
+            }
+        }
         // Decompose (Image §3.2): `layer_count` up to the most an offer allows, `composite` only where an offer makes one.
         if spec.operation == "image.decompose" { Decompose.narrow(&properties, offers: candidates) }
         if rewrites, case .object(var schema)? = ImageProfile.vocabularySchema(ImageProfile.Param.promptEnhance, operation: spec.operation) {

@@ -21,11 +21,14 @@ final class FakeHost: ModelHost {
     let echoEdits: Set<String>
     /// The score a segmenter gives a box prompt (a real one scores a miss near zero and may still return pixels).
     let boxScore: Float
+    /// Routes a capability's helper to a model that isn't default-routable when no other serves it (a host whose only
+    /// inpainter is under restricted terms).
+    let routesRestricted: Bool
 
     init(_ cards: [ModelCard] = FakeHost.catalog, failure: (any Error & Sendable)? = nil, extraLayers: Int = 0,
-         echoEdits: Set<String> = [], boxScore: Float = 0.9) {
+         echoEdits: Set<String> = [], boxScore: Float = 0.9, routesRestricted: Bool = false) {
         self.cards = cards; self.failure = failure; self.extraLayers = extraLayers; self.echoEdits = echoEdits
-        self.boxScore = boxScore
+        self.boxScore = boxScore; self.routesRestricted = routesRestricted
     }
 
     func models() async -> [ModelCard] { cards }
@@ -33,6 +36,7 @@ final class FakeHost: ModelHost {
     func route(_ capability: ModelCapability, model: String?) async throws -> ModelRoute {
         let card = model.map { id in cards.first { $0.id == id && $0.capabilities.contains(capability) } }
             ?? cards.first { $0.capabilities.contains(capability) && $0.isDefaultRoutable }
+            ?? (routesRestricted ? cards.first { $0.capabilities.contains(capability) } : nil)
         guard let card else { throw MESError(.modelUnavailable, "No model \(model ?? "(default)") for \(capability).") }
         return ModelRoute(id: card.id, packageID: "fake." + card.id, capability: capability, displayName: card.displayName,
                           license: card.license, envelope: card.envelope, defaults: card.defaults, revision: card.revision,

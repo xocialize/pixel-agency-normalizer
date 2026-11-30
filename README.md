@@ -144,6 +144,26 @@ a model:
 Both measured here on the fake host only (19 tests since 0.5.2; 0.5.1 also runs the conformance suite over a host with both). Not run in this repository: real models. Gaea checks them with
 Fibo 2.0 (AB-T-0496, AB-A-0299).
 
+**A result says what painted, and an offer says whether it uses the prompt** (0.6.0; AB-A-0357, AB-A-0358, AB-A-0359;
+MES RFC 0012, media-engine-spec ≥ 0.17.0).
+- **A fallback names the inpainter as the result's model.** When an edit model leaves its region unusable twice on
+  `image.fill`, `image.extend` or `image.erase`, the inpainter fills it, as before. `RunOutput.producedBy` now names
+  the inpainter, so `provenance.model` is the inpainter and `provenance.substituted_for` is the chosen model.
+  `plan.model` still names the chosen one. No seed is reported. The job warns `model_fallback` and does not also warn
+  `prompt_ignored`.
+- **The inpainter that bridges an extend's seam is a helper**, with the role `seam`.
+- **The inpainter is under the request's policy in both places.** A fallback it can't serve fails `policy_unmet`. A
+  seam it can't bridge is left out with `helper_skipped_by_policy`, and the border stays as the edit model painted it.
+- **Every `image.fill` and `image.extend` offer states `supports.prompt`:** `true` for a model with the `imageEdit`
+  capability, `false` for an inpainter. That is the test `RunPlan.generative` routes by. A host with no edit model
+  therefore has no offer that says `true`.
+- **Quant and port licence** are the host's to report: it sets `RunOutput.quants` and `.portLicenses` by model id on
+  the output the normalizer returns, as Gaea does `revisions`. The normalizer sets neither.
+- `effective.model_params.fallback` and `.seam` are unchanged.
+
+Measured on the fake host only (23 tests, 19 before; the conformance suite's IMAGE-022 and BASE-020 among them). Not
+run in this repository: real models, and Gaea's own filtering of offers by memory budget.
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE).
